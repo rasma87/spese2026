@@ -1241,11 +1241,17 @@ function onLeave() {
   var best = (parses(raw) && !unsaved) ? raw : (lastJson || (parses(raw) ? raw : null));
   if (!best) { saveView(true); return; }
   logEv('uscita', { rev: revOf(best), voci: hasData(best) ? countVoci(loadState(best)) : 0 });
-  idbWriteMain(best, revOf(best), null, true);
+  // di solito la memoria di riserva ha già questo stato (scritto a ogni modifica): allora
+  // non si avvia nessuna transazione proprio mentre Android sta per congelare la pagina
+  if (best !== lastIdbJson) idbWriteMain(best, revOf(best), null, true);
   if (hasData(best)) makeBackup(best);
   saveView(true);   // dopo i dati, così non li rallenta
 }
-document.addEventListener('freeze', function () { logEv('congelata'); saveView(true); });
+// Mentre Android congela la pagina non si avviano scritture sulla memoria di riserva:
+// resterebbero a metà e bloccherebbero le altre finestre dell'app. Solo la vista nella scheda.
+document.addEventListener('freeze', function () {
+  try { if (viewReady) sessionStorage.setItem(VIEW_KEY, JSON.stringify(viewState())); } catch (e) {}
+});
 document.addEventListener('resume', function () { logEv('scongelata'); });
 document.addEventListener('visibilitychange', function () {
   if (document.visibilityState === 'visible') onResume();
@@ -1323,17 +1329,31 @@ function makeBackup(raw) {
       for (var i = BK_KEEP; i < keys.length; i++) if (keys[i] !== keepLs) localStorage.removeItem(keys[i]);
     }
   } catch (e) {}
-  // la stessa copia anche nella memoria di riserva
-  idbBackups().then(function (list) {
-    if (list.length && list[0].raw === raw) return null;
-    return idbPut('backup:' + k, raw).then(idbBackups).then(function (l2) {
-      if (l2.length <= BK_KEEP) return;
-      idbTx('readwrite', function (st) {
-        var pr = st.get(PENDING_KEY);
-        pr.onsuccess = function () {
-          for (var j = BK_KEEP; j < l2.length; j++) if (l2[j].key !== pr.result) st['delete'](l2[j].key);
-        };
-      });
+  // la stessa copia anche nella memoria di riserva: una sola scrittura (si confronta con l'ultima
+  // copia ricordata in memoria; la si legge solo la prima volta). La pulizia delle copie vecchie
+  // si fa all'avvio (pruneIdbBackups), mai mentre si esce dall'app.
+  if (!idbBackupChecked) {
+    idbBackupChecked = true;
+    idbBackups().then(function (list) {
+      if (list.length && lastIdbBackupRaw === null) lastIdbBackupRaw = list[0].raw;
+      if (raw !== lastIdbBackupRaw) { lastIdbBackupRaw = raw; idbPut('backup:' + k, raw); }
+    });
+  } else if (raw !== lastIdbBackupRaw) {
+    lastIdbBackupRaw = raw;
+    idbPut('backup:' + k, raw);
+  }
+}
+var idbBackupChecked = false, lastIdbBackupRaw = null;
+/* Tiene solo le ultime BK_KEEP copie nella memoria di riserva, senza mai eliminare quella
+   proposta all'utente. All'avvio, lontano dai momenti in cui Android congela la pagina. */
+function pruneIdbBackups() {
+  idbBackups().then(function (l2) {
+    if (l2.length <= BK_KEEP) return;
+    idbTx('readwrite', function (st) {
+      var pr = st.get(PENDING_KEY);
+      pr.onsuccess = function () {
+        for (var j = BK_KEEP; j < l2.length; j++) if (l2[j].key !== pr.result) st['delete'](l2[j].key);
+      };
     });
   });
 }
@@ -1409,6 +1429,7 @@ function renderBackups() {
 /* Sostituisce i dati con quelli dati, dopo aver salvato una copia di quelli attuali
    (così anche un ripristino si può annullare). */
 function restoreFrom(raw) {
+  if (!ready) return;   // durante il caricamento non si toccano i dati
   var obj;
   try { obj = JSON.parse(raw); } catch (e) { obj = null; }
   if (!obj || typeof obj !== 'object' || (!obj.global && !obj[0] && !obj[4] && !obj['0'])) {
@@ -1448,7 +1469,7 @@ el('import-file').addEventListener('change', function () {
   if (!f) return;
   var reader = new FileReader();
   reader.onload = function () {
-    if (confirm('Sostituire i dati attuali con quelli del file?\n(I dati attuali restano tra le copie automatiche.)')) restoreFrom(String(reader.result));
+    if (ready && confirm('Sostituire i dati attuali con quelli del file?\n(I dati attuali restano tra le copie automatiche.)')) restoreFrom(String(reader.result));
   };
   reader.readAsText(f);
   this.value = '';
@@ -1469,31 +1490,37 @@ var IDB_STORE = 'dati';
 var WRITTEN_MAX = 2000;    // impronte degli ultimi stati scritti da questa versione
 var PENDING_KEY = 'pending-other';      // IndexedDB: copia proposta all'utente e non ancora decisa
 var PENDING_LS = 'spese2026-pending';   // la stessa informazione in localStorage (nuova chiave)
-var LOG_KEY = 'log';                    // IndexedDB: registro degli ultimi eventi, per capire cosa succede
+var LOG_PREFIX = 'log:';                // IndexedDB: registro degli ultimi eventi, per capire cosa succede
 var LOG_MAX = 200;
-var logQueue = [], logBusy = false;
-/* Annota un evento nel registro (solo sul telefono, nella memoria di riserva). */
+var logSeq = 0;
+/* Annota un evento nel registro (solo sul telefono, nella memoria di riserva).
+   Ogni evento è una sola scrittura, senza letture prima: così la transazione non resta
+   mai a metà se Android congela la pagina subito dopo (bloccherebbe le altre finestre). */
 function logEv(ev, d) {
   var e = { t: Date.now(), e: ev };
   if (d) for (var k in d) if (d[k] !== undefined) e[k] = d[k];
-  logQueue.push(e);
-  if (!logBusy) flushLog();
+  var key = LOG_PREFIX + ('000000000000000' + e.t).slice(-15) + ':' + ('000' + (logSeq++ % 10000)).slice(-4);
+  idbPut(key, e);
 }
-function flushLog() {
-  if (!logQueue.length) { logBusy = false; return; }
-  logBusy = true;
-  var batch = logQueue; logQueue = [];
+/* Ultimi n eventi, dal più vecchio al più recente. */
+function readLog(n) {
+  return idbTx('readonly', function (st, out) {
+    out.value = [];
+    var r = st.openCursor(IDBKeyRange.bound(LOG_PREFIX, LOG_PREFIX + '\uffff'));
+    r.onsuccess = function () { var c = r.result; if (c) { out.value.push(c.value); c['continue'](); } };
+  }).then(function (o) { var l = o && o.value ? o.value : []; return l.slice(-n); });
+}
+/* Tiene solo gli ultimi LOG_MAX eventi (all'avvio, lontano dai momenti in cui Android congela). */
+function pruneLog() {
   idbTx('readwrite', function (st) {
-    var g = st.get(LOG_KEY);
-    g.onsuccess = function () {
-      try {
-        var list = Array.isArray(g.result) ? g.result : [];
-        list = list.concat(batch);
-        if (list.length > LOG_MAX) list = list.slice(list.length - LOG_MAX);
-        st.put(list, LOG_KEY);
-      } catch (e) {}
+    var keys = [], r = st.openKeyCursor ? st.openKeyCursor(IDBKeyRange.bound(LOG_PREFIX, LOG_PREFIX + '\uffff')) : null;
+    if (!r) return;
+    r.onsuccess = function () {
+      var c = r.result;
+      if (c) { keys.push(c.key); c['continue'](); return; }
+      for (var i = 0; i < keys.length - LOG_MAX; i++) st['delete'](keys[i]);
     };
-  }).then(flushLog, flushLog);
+  });
 }
 function countVoci(st) {
   var n = 0;
@@ -1612,8 +1639,9 @@ function idbWriteMain(json, rev, backupRaw, strict) {
         st.put(list, 'written');
       } catch (e) { try { st.transaction.abort(); } catch (e2) {} }
     };
-  }, strict).then(function (o) { return !!o; });
+  }, strict).then(function (o) { if (o) lastIdbJson = json; return !!o; });
 }
+var lastIdbJson = null;   // ultimo stato scritto con successo nella memoria di riserva
 /* Copie nella memoria di riserva: [{key, raw}], la più recente per prima. */
 function idbBackups() {
   return idbTx('readonly', function (st, out) {
@@ -1906,10 +1934,10 @@ function renderDiag() {
     if (!ENV.standalone && !ENV.webview && !ENV.inApp) html += '<p style="font-size:.75rem;color:var(--muted);margin-top:8px">Controlla che la scheda di Chrome non sia in incognito (barra scura con l\'icona del cappello e degli occhiali): in incognito tutto viene cancellato alla chiusura.</p>';
     html += '<div class="card-title" style="margin:14px 0 6px">Ultimi eventi</div><div id="log-box" style="font-family:var(--mono);font-size:.68rem;color:var(--muted);line-height:1.5;overflow-wrap:anywhere">…</div>';
     el('diag-box').innerHTML = html;
-    idbGet(LOG_KEY).then(function (list) {
+    readLog(15).then(function (list) {
       var box = el('log-box');
       if (!box) return;
-      list = Array.isArray(list) ? list.slice(-15).reverse() : [];
+      list = list.slice().reverse();
       box.innerHTML = list.length ? list.map(function (x) { return esc(logLine(x)); }).join('<br>') : 'nessuno';
     });
   };
@@ -1921,8 +1949,7 @@ function copyDiag() {
     var rows = diagRows(l.length), txt = 'Spese 2026 — stato del salvataggio\n';
     for (var i = 0; i < rows.length; i++) txt += rows[i][0] + ': ' + rows[i][1] + '\n';
     txt += 'UA: ' + ENV.ua + '\nReferrer: ' + (document.referrer || '—') + '\n';
-    return idbGet(LOG_KEY).then(function (list) {
-      list = Array.isArray(list) ? list.slice(-80) : [];
+    return readLog(80).then(function (list) {
       txt += '\nEventi:\n' + list.map(logLine).join('\n') + '\n';
       return txt;
     });
@@ -2023,6 +2050,7 @@ function finishBoot(idbRaw, idbDiag, written, idbRead, pendingKey, idbView) {
   else if (corrupt) showToast('⚠️ Dati salvati illeggibili: copia di sicurezza conservata', 'error', 6000);
   else if (recovered.length) showToast('↺ Dati recuperati: ' + recovered.join(', '), 'ok', 5000);
   try { checkEnvironment(); checkRecovery(); checkPending(pendingKey); } catch (e) {}
+  setTimeout(function () { pruneLog(); pruneIdbBackups(); }, 3000);
   restoreScroll(savedView ? savedView.y : 0);   // dopo gli avvisi in cima, così la posizione torna giusta
   // Chiede al browser di non cancellare mai i dati salvati per liberare spazio.
   try {

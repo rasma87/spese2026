@@ -37,6 +37,7 @@
 
 * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
 
+html, body { overscroll-behavior-y: contain; }   /* niente ricarica tirando giù la pagina */
 body {
   font-family: var(--font);
   background: var(--bg);
@@ -300,6 +301,10 @@ body {
 .diag-row span:last-child { text-align: right; overflow-wrap: anywhere; }
 body.booting .content, body.booting .bottom-nav { pointer-events: none; }
 body.booting .content { opacity: .6; }
+/* nel primo istante dell'apertura non si mostrano numeri che potrebbero cambiare subito dopo;
+   se la memoria è lenta (oltre 1,5 s) si mostrano, sbiaditi, con l'avviso di caricamento */
+body.booting:not(.slow) .content { visibility: hidden; }
+body.booting #alert-box { pointer-events: auto; }
 
 /* ── PROGRESS BAR ── */
 .progress-bar-bg { background: var(--bg3); border-radius: 4px; height: 6px; overflow: hidden; }
@@ -596,7 +601,10 @@ function persist(backupRaw) {
   } catch (e) {
     unsaved = true;
     // l'avviso rosso solo se non è riuscita nemmeno la memoria di riserva
-    idbDone.then(function (ok) { if (!ok) showToast('⚠️ Salvataggio non riuscito', 'error', 4000); });
+    idbDone.then(function (ok) {
+      logEv('salvataggio-principale-fallito', { riserva: ok });
+      if (!ok) showToast('⚠️ Salvataggio non riuscito', 'error', 4000);
+    });
     return false;
   }
 }
@@ -612,12 +620,14 @@ function syncFromStorage() {
     // localStorage svuotato o rovinato mentre l'app era aperta: i dati in memoria
     // non si buttano, si riscrivono
     if (raw) { try { if (!localStorage.getItem('spese2026-illeggibile')) localStorage.setItem('spese2026-illeggibile', raw); } catch (e) {} }
+    logEv('principale-vuota', { illeggibile: !!raw, riscritta: stateHasData(S) });
     if (stateHasData(S)) persist(); else lastRaw = raw;
     return false;
   }
   // un'altra finestra ha salvato: si prendono i suoi dati, ma la revisione non torna
   // indietro e, se i suoi dati sono più vecchi dei nostri, i nostri finiscono tra le copie
   var prev = Math.max(S.rev || 0, revSeen);
+  logEv('altra-finestra', { rev: revOf(raw), mio: prev, propria: ownFormat(raw), voci: countVoci(loadState(raw)) });
   if (revOf(raw) < prev && lastJson && hasData(lastJson)) makeBackup(lastJson);
   S = loadState(raw);
   if (S.rev < prev) S.rev = prev;
@@ -1010,7 +1020,7 @@ document.addEventListener('click', function (e) {
   if (a === 'add-voce' || a === 'del-voce' || a === 'toggle-tipo' || a === 'toggle-saldo-sign') {
     resynced = syncFromStorage();
     if (resynced) rerenderPreservingUI();
-    if (resynced && (a === 'del-voce' || a === 'toggle-tipo')) return;
+    if (resynced && (a === 'del-voce' || a === 'toggle-tipo')) { logEv('tocco-ignorato', { azione: a }); return; }
   }
   var m = S.months[currentMonth];
 
@@ -1021,6 +1031,7 @@ document.addEventListener('click', function (e) {
     var body = el('cat-body-' + ci);
     var open = body.classList.toggle('open');
     el('cat-arrow-' + ci).textContent = open ? '⌄' : '›';
+    saveView();
 
   } else if (a === 'add-voce') {
     m.cats[CATEGORIES[ci]].push({ desc: '', amount: '', tipo: 'carta' });
@@ -1032,11 +1043,13 @@ document.addEventListener('click', function (e) {
     }
     renderVoci(ci);
     updateAllTotals();
+    saveView();
     var list = el('voci-' + ci);
     var descs = list ? list.querySelectorAll('.voce-desc') : [];
     if (descs.length) descs[descs.length - 1].focus();
 
   } else if (a === 'del-voce') {
+    logEv('voce-eliminata', { mese: MONTHS[currentMonth], cat: ci });
     m.cats[CATEGORIES[ci]].splice(ii, 1);
     var ok = persist();
     renderVoci(ci);
@@ -1073,6 +1086,7 @@ document.addEventListener('click', function (e) {
     el('monthModal').classList.remove('open');
     syncFromStorage();
     renderSpese();
+    saveView();
 
   } else if (a === 'export-backup') {
     exportBackup();
@@ -1092,6 +1106,7 @@ document.addEventListener('click', function (e) {
     var box = t.closest('.alert');
     if (box) {
       if (box.getAttribute('data-alert') === 'other-copy') clearPending();   // "Tieni questa"
+      if (box.getAttribute('data-alert') === 'browser') { try { localStorage.setItem(BROWSER_NOTICE_KEY, ENV.browser); } catch (e) {} }
       box.remove();
     }
 
@@ -1100,43 +1115,150 @@ document.addEventListener('click', function (e) {
   }
 });
 
-function switchTab(tab) {
+function showTab(tab) {
   var sections = document.querySelectorAll('.section');
   for (var i = 0; i < sections.length; i++) sections[i].classList.remove('active');
   var tabs = document.querySelectorAll('.tab, .nav-btn');
   for (var j = 0; j < tabs.length; j++) tabs[j].classList.toggle('active', tabs[j].dataset.tab === tab);
   el('tab-' + tab).classList.add('active');
+}
+function switchTab(tab) {
+  showTab(tab);
   if (tab === 'riepilogo') { renderBackups(); renderDiag(); }
   if (syncFromStorage()) rerenderPreservingUI(); else updateAllTotals();
+  saveView();
+}
+
+/* ══════════════════════════════════════════════════════════════════════
+   VISTA — dove si trovava l'utente: mese, scheda, categorie aperte e
+   scorrimento. Android può chiudere o ricaricare l'app mentre è in secondo
+   piano: al ritorno si riparte da lì, non dal mese di oggi con tutto chiuso.
+   Dopo qualche ora, o se nel frattempo è cambiato il mese, si riparte dal
+   mese di oggi. (Solo la vista: i dati non c'entrano.)
+   ══════════════════════════════════════════════════════════════════════ */
+var VIEW_KEY = 'spese2026-vista';
+var VIEW_MAX_AGE = 2 * 60 * 60 * 1000;   // dopo 2 ore lontano dall'app si riparte dal mese di oggi
+var viewReady = false;
+var hiddenAt = 0;                         // quando l'app è andata in secondo piano
+function activeTab() {
+  var sec = document.querySelector('.section.active');
+  return sec ? sec.id.replace('tab-', '') : 'spese';
+}
+function openCats() {
+  var o = [];
+  for (var ci = 0; ci < CATEGORIES.length; ci++) { var b = el('cat-body-' + ci); if (b && b.classList.contains('open')) o.push(CATEGORIES[ci]); }
+  return o;
+}
+function viewState() {
+  // t = quando l'utente ha lasciato l'app (non quando arriva l'evento: a pagina già nascosta
+  // da ore, un ricaricamento non deve far ripartire il conteggio delle 2 ore)
+  return { t: hiddenAt || Date.now(), mese: currentMonth, scelto: monthPickedByUser, scheda: activeTab(), aperte: openCats(), y: Math.round(window.scrollY || 0) };
+}
+/* Salva la vista nella scheda (sessionStorage). Con durable, quando si lascia l'app, anche in
+   localStorage e nella memoria di riserva: servono a una nuova apertura e sopravvivono anche
+   se Android chiude Chrome del tutto (Chrome per Android cancella sessionStorage a ogni riavvio).
+   Così un'altra finestra aperta mentre si usa questa non ne eredita la vista. */
+function saveView(durable) {
+  if (!viewReady) return;
+  var v = viewState(), j = JSON.stringify(v);
+  try { sessionStorage.setItem(VIEW_KEY, j); } catch (e) {}
+  if (durable) {
+    try { localStorage.setItem(VIEW_KEY, j); } catch (e) {}
+    idbPut('vista', v);
+  }
+}
+function parseView(v) {
+  if (typeof v === 'string') { try { v = JSON.parse(v); } catch (e) { return null; } }
+  if (!v || typeof v !== 'object') return null;
+  var age = Date.now() - (+v.t || 0);
+  // tollera piccoli salti indietro dell'orologio (correzione automatica dell'ora del telefono)
+  if (!(age > -10 * 60 * 1000 && age < VIEW_MAX_AGE)) return null;
+  if (!(v.mese >= 0 && v.mese < MONTHS.length)) return null;
+  if (['spese', 'banca', 'riepilogo'].indexOf(v.scheda) < 0) v.scheda = 'spese';
+  if (!Array.isArray(v.aperte)) v.aperte = [];
+  return v;
+}
+/* Vista da ripristinare subito all'avvio: quella di questa scheda, altrimenti l'ultima salvata. */
+function loadView() {
+  var ss = null, ls = null;
+  try { ss = parseView(sessionStorage.getItem(VIEW_KEY)); } catch (e) {}
+  if (ss) { ss.src = 'scheda'; return ss; }
+  try { ls = parseView(localStorage.getItem(VIEW_KEY)); } catch (e) {}
+  if (ls) ls.src = 'locale';
+  return ls;
+}
+function applyOpenCats(list) {
+  for (var i = 0; i < list.length; i++) {
+    var ci = typeof list[i] === 'number' ? list[i] : CATEGORIES.indexOf(list[i]);
+    var b = el('cat-body-' + ci);
+    if (b) { b.classList.add('open'); el('cat-arrow-' + ci).textContent = '⌄'; }
+  }
+}
+/* Riporta lo scorrimento alla posizione salvata, anche se la pagina cresce di altezza
+   poco dopo (liste disegnate in ritardo); si ferma appena l'utente tocca lo schermo. */
+function restoreScroll(y) {
+  y = +y || 0;
+  var start = Date.now(), stop = false;
+  var cancel = function () { stop = true; };
+  // qualunque gesto dell'utente, o l'uscita dall'app, ferma subito il riposizionamento
+  try {
+    var evs = ['pointerdown', 'touchstart', 'wheel', 'keydown'];
+    for (var i = 0; i < evs.length; i++) window.addEventListener(evs[i], cancel, { once: true, passive: true, capture: true });
+    document.addEventListener('visibilitychange', cancel, { once: true });
+  } catch (e) {}
+  (function again() {
+    if (stop || Date.now() - start > 1500) return;   // al massimo 1,5 s dall'apertura, a orologio
+    window.scrollTo(0, y);
+    if (Math.abs((window.scrollY || 0) - y) > 2) setTimeout(again, 100);
+  })();
 }
 
 /* Quando l'app torna in primo piano (o un'altra scheda salva) si riallinea
    ai dati salvati e, se l'utente non ha scelto un mese a mano, al mese di oggi. */
 function onResume() {
   if (!ready) return;
+  var away = hiddenAt ? Date.now() - hiddenAt : 0;
+  hiddenAt = 0;
+  // dopo più di 2 ore lontano dall'app si riparte dal mese di oggi (come a una nuova apertura);
+  // per assenze brevi il mese non cambia mai, nemmeno a cavallo della mezzanotte
+  if (away > VIEW_MAX_AGE) monthPickedByUser = false;
+  var prevRev = S.rev;
   var changed = syncFromStorage();
-  if (!monthPickedByUser) {
+  logEv('ritorno', changed ? { da: prevRev, a: S.rev, voci: countVoci(S) } : null);
+  if (!monthPickedByUser && away > VIEW_MAX_AGE) {
     var mi = monthForDate(new Date());
     if (mi !== currentMonth) {
+      logEv('mese-automatico', { da: MONTHS[currentMonth], a: MONTHS[mi] });
       currentMonth = mi; changed = true;
       if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
       el('monthModal').classList.remove('open');
     }
   }
-  if (changed) rerenderPreservingUI();
+  if (changed) { rerenderPreservingUI(); saveView(); }
 }
 /* Uscendo dall'app: copia di sicurezza e scrittura su disco forzata
    della memoria di riserva, prima che Android possa chiudere l'app. */
 function onLeave() {
   if (!ready) return;
+  if (!hiddenAt) hiddenAt = Date.now();
   // localStorage è condiviso tra le finestre e contiene lo stato più recente,
   // a meno che l'ultima scrittura di questa istanza non sia fallita
   var raw = readRaw();
   var best = (parses(raw) && !unsaved) ? raw : (lastJson || (parses(raw) ? raw : null));
-  if (!best) return;
-  idbWriteMain(best, revOf(best), null, true);
+  if (!best) { saveView(true); return; }
+  logEv('uscita', { rev: revOf(best), voci: hasData(best) ? countVoci(loadState(best)) : 0 });
+  // di solito la memoria di riserva ha già questo stato (scritto a ogni modifica): allora
+  // non si avvia nessuna transazione proprio mentre Android sta per congelare la pagina
+  if (best !== lastIdbJson) idbWriteMain(best, revOf(best), null, true);
   if (hasData(best)) makeBackup(best);
+  saveView(true);   // dopo i dati, così non li rallenta
 }
+// Mentre Android congela la pagina non si avviano scritture sulla memoria di riserva:
+// resterebbero a metà e bloccherebbero le altre finestre dell'app. Solo la vista nella scheda.
+document.addEventListener('freeze', function () {
+  try { if (viewReady) sessionStorage.setItem(VIEW_KEY, JSON.stringify(viewState())); } catch (e) {}
+});
+document.addEventListener('resume', function () { logEv('scongelata'); });
 document.addEventListener('visibilitychange', function () {
   if (document.visibilityState === 'visible') onResume();
   else onLeave();
@@ -1213,17 +1335,31 @@ function makeBackup(raw) {
       for (var i = BK_KEEP; i < keys.length; i++) if (keys[i] !== keepLs) localStorage.removeItem(keys[i]);
     }
   } catch (e) {}
-  // la stessa copia anche nella memoria di riserva
-  idbBackups().then(function (list) {
-    if (list.length && list[0].raw === raw) return null;
-    return idbPut('backup:' + k, raw).then(idbBackups).then(function (l2) {
-      if (l2.length <= BK_KEEP) return;
-      idbTx('readwrite', function (st) {
-        var pr = st.get(PENDING_KEY);
-        pr.onsuccess = function () {
-          for (var j = BK_KEEP; j < l2.length; j++) if (l2[j].key !== pr.result) st['delete'](l2[j].key);
-        };
-      });
+  // la stessa copia anche nella memoria di riserva: una sola scrittura (si confronta con l'ultima
+  // copia ricordata in memoria; la si legge solo la prima volta). La pulizia delle copie vecchie
+  // si fa all'avvio (pruneIdbBackups), mai mentre si esce dall'app.
+  if (!idbBackupChecked) {
+    idbBackupChecked = true;
+    idbBackups().then(function (list) {
+      if (list.length && lastIdbBackupRaw === null) lastIdbBackupRaw = list[0].raw;
+      if (raw !== lastIdbBackupRaw) { lastIdbBackupRaw = raw; idbPut('backup:' + k, raw); }
+    });
+  } else if (raw !== lastIdbBackupRaw) {
+    lastIdbBackupRaw = raw;
+    idbPut('backup:' + k, raw);
+  }
+}
+var idbBackupChecked = false, lastIdbBackupRaw = null;
+/* Tiene solo le ultime BK_KEEP copie nella memoria di riserva, senza mai eliminare quella
+   proposta all'utente. All'avvio, lontano dai momenti in cui Android congela la pagina. */
+function pruneIdbBackups() {
+  idbBackups().then(function (l2) {
+    if (l2.length <= BK_KEEP) return;
+    idbTx('readwrite', function (st) {
+      var pr = st.get(PENDING_KEY);
+      pr.onsuccess = function () {
+        for (var j = BK_KEEP; j < l2.length; j++) if (l2[j].key !== pr.result) st['delete'](l2[j].key);
+      };
     });
   });
 }
@@ -1299,6 +1435,7 @@ function renderBackups() {
 /* Sostituisce i dati con quelli dati, dopo aver salvato una copia di quelli attuali
    (così anche un ripristino si può annullare). */
 function restoreFrom(raw) {
+  if (!ready) return;   // durante il caricamento non si toccano i dati
   var obj;
   try { obj = JSON.parse(raw); } catch (e) { obj = null; }
   if (!obj || typeof obj !== 'object' || (!obj.global && !obj[0] && !obj[4] && !obj['0'])) {
@@ -1307,8 +1444,11 @@ function restoreFrom(raw) {
   }
   syncFromStorage();
   var cur = readRaw() || lastJson || null;
+  logEv('ripristino', { prima: countVoci(S), dopo: countVoci(loadState(raw)) });
   makeBackup(cur);
+  var hadLegacy = S && S.legacyBImported;
   S = loadState(raw);   // persist() gli darà una revisione più alta di tutte
+  if (hadLegacy) S.legacyBImported = true;
   // la copia dei dati attuali va nella stessa scrittura del ripristino
   persist(cur && hasData(cur) ? cur : null);
   rerenderPreservingUI();
@@ -1335,7 +1475,7 @@ el('import-file').addEventListener('change', function () {
   if (!f) return;
   var reader = new FileReader();
   reader.onload = function () {
-    if (confirm('Sostituire i dati attuali con quelli del file?\n(I dati attuali restano tra le copie automatiche.)')) restoreFrom(String(reader.result));
+    if (ready && confirm('Sostituire i dati attuali con quelli del file?\n(I dati attuali restano tra le copie automatiche.)')) restoreFrom(String(reader.result));
   };
   reader.readAsText(f);
   this.value = '';
@@ -1356,6 +1496,49 @@ var IDB_STORE = 'dati';
 var WRITTEN_MAX = 2000;    // impronte degli ultimi stati scritti da questa versione
 var PENDING_KEY = 'pending-other';      // IndexedDB: copia proposta all'utente e non ancora decisa
 var PENDING_LS = 'spese2026-pending';   // la stessa informazione in localStorage (nuova chiave)
+var LOG_PREFIX = 'log:';                // IndexedDB: registro degli ultimi eventi, per capire cosa succede
+var LOG_MAX = 200;
+var logSeq = 0;
+/* Annota un evento nel registro (solo sul telefono, nella memoria di riserva).
+   Ogni evento è una sola scrittura, senza letture prima: così la transazione non resta
+   mai a metà se Android congela la pagina subito dopo (bloccherebbe le altre finestre). */
+function logEv(ev, d) {
+  var e = { t: Date.now(), e: ev };
+  if (d) for (var k in d) if (d[k] !== undefined) e[k] = d[k];
+  var key = LOG_PREFIX + ('000000000000000' + e.t).slice(-15) + ':' + ('000' + (logSeq++ % 10000)).slice(-4);
+  idbPut(key, e);
+}
+/* Ultimi n eventi, dal più vecchio al più recente. */
+function readLog(n) {
+  return idbTx('readonly', function (st, out) {
+    out.value = [];
+    var r = st.openCursor(IDBKeyRange.bound(LOG_PREFIX, LOG_PREFIX + '\uffff'));
+    r.onsuccess = function () { var c = r.result; if (c) { out.value.push(c.value); c['continue'](); } };
+  }).then(function (o) { var l = o && o.value ? o.value : []; return l.slice(-n); });
+}
+/* Tiene solo gli ultimi LOG_MAX eventi (all'avvio, lontano dai momenti in cui Android congela). */
+function pruneLog() {
+  idbTx('readwrite', function (st) {
+    var keys = [], r = st.openKeyCursor ? st.openKeyCursor(IDBKeyRange.bound(LOG_PREFIX, LOG_PREFIX + '\uffff')) : null;
+    if (!r) return;
+    r.onsuccess = function () {
+      var c = r.result;
+      if (c) { keys.push(c.key); c['continue'](); return; }
+      for (var i = 0; i < keys.length - LOG_MAX; i++) st['delete'](keys[i]);
+    };
+  });
+}
+function countVoci(st) {
+  var n = 0;
+  try { for (var mi = 0; mi < MONTHS.length; mi++) for (var c = 0; c < CATEGORIES.length; c++) n += st.months[mi].cats[CATEGORIES[c]].length; } catch (e) {}
+  return n;
+}
+function logLine(x) {
+  var d = new Date(x.t), p = function (n) { return (n < 10 ? '0' : '') + n; };
+  var s = p(d.getDate()) + '/' + p(d.getMonth() + 1) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds()) + ' ' + x.e;
+  for (var k in x) if (k !== 't' && k !== 'e') s += ' ' + k + '=' + (typeof x[k] === 'object' ? JSON.stringify(x[k]) : x[k]);
+  return s;
+}
 var idbConn = null;
 var idbAvailable = null;   // null = non ancora verificato
 
@@ -1407,6 +1590,7 @@ function hashStr(s) {
   return h.toString(16) + ':' + s.length;
 }
 function revOf(raw) { try { return +JSON.parse(raw).rev || 0; } catch (e) { return -1; } }
+function savedAtOf(raw) { try { return +JSON.parse(raw).savedAt || 0; } catch (e) { return 0; } }
 function parses(raw) { if (typeof raw !== 'string') return false; try { JSON.parse(raw); return true; } catch (e) { return false; } }
 /* Scritto da questa versione? persist() mette 'rev' dopo 'legacyBImported';
    la versione precedente lo conservava come campo sconosciuto, prima di 'global'. */
@@ -1442,7 +1626,10 @@ function idbWriteMain(json, rev, backupRaw, strict) {
         var cur = g.result;
         noMain = typeof cur !== 'string';
         if (typeof cur === 'string' && !parses(cur)) st.put(cur, 'illeggibile:' + k);   // mai buttata
-        else if (typeof cur === 'string' && cur !== json && revOf(cur) > rev && hasData(cur)) st.put(cur, 'backup:' + k + 'x');
+        else if (typeof cur === 'string' && cur !== json && revOf(cur) > rev && hasData(cur)) {
+          st.put(cur, 'backup:' + k + 'x');
+          if (!idbBootRead) st.put('backup:' + k + 'x', PENDING_KEY);   // mai letta: la si propone al prossimo avvio
+        }
         st.put(json, 'main');
       } catch (e) { try { st.transaction.abort(); } catch (e2) {} }
     };
@@ -1458,8 +1645,9 @@ function idbWriteMain(json, rev, backupRaw, strict) {
         st.put(list, 'written');
       } catch (e) { try { st.transaction.abort(); } catch (e2) {} }
     };
-  }, strict).then(function (o) { return !!o; });
+  }, strict).then(function (o) { if (o) lastIdbJson = json; return !!o; });
 }
+var lastIdbJson = null;   // ultimo stato scritto con successo nella memoria di riserva
 /* Copie nella memoria di riserva: [{key, raw}], la più recente per prima. */
 function idbBackups() {
   return idbTx('readonly', function (st, out) {
@@ -1482,7 +1670,9 @@ function chooseCopy(lsRaw, lsCorrupt, idbRaw, written) {
   if (idbRev > lsRev || (idbRev === lsRev && Array.isArray(written) && hasData(idbRaw))) {
     // localStorage è rimasto indietro: è uno stato scritto (o registrato) da questa versione?
     if (!Array.isArray(written)) return 'idb';
-    if (written.indexOf(hashStr(lsRaw)) >= 0 || ownFormat(lsRaw)) return 'idb';
+    // (se localStorage è più recente nel tempo vuol dire che in quella sessione la memoria di
+    // riserva non rispondeva: vince localStorage e l'altra copia viene conservata e proposta)
+    if (written.indexOf(hashStr(lsRaw)) >= 0 || (ownFormat(lsRaw) && savedAtOf(lsRaw) <= savedAtOf(idbRaw))) return 'idb';
     // no: l'ha scritto un'altra versione dell'app o un ripristino → vince localStorage,
     // e la copia della memoria di riserva finisce tra le copie di sicurezza
   }
@@ -1493,7 +1683,7 @@ function chooseCopy(lsRaw, lsCorrupt, idbRaw, written) {
    DIAGNOSI — dice in che modo è aperta l'app e se il browser conserva
    davvero i dati tra un'apertura e l'altra.
    ══════════════════════════════════════════════════════════════════════ */
-var APP_VERSION = '14 ottobre 2026';
+var APP_VERSION = '3 dicembre 2026';
 var DIAG_KEY = 'spese2026-diag';
 var diag = { opens: 0, firstSeen: 0, prevOpen: 0, lsWiped: false, bootSource: '', countStarted: false };
 var persisted = null;
@@ -1592,6 +1782,7 @@ function detectPrivate() {
 
 /* ── AVVISI IN CIMA ALLA PAGINA ───────────────────────────────────── */
 function showAlert(id, html, kind) {
+  logEv('avviso', { id: id });
   clearAlert(id);
   var d = document.createElement('div');
   d.className = 'alert' + (kind === 'ok' ? ' ok' : '');
@@ -1623,6 +1814,7 @@ function checkEnvironment() {
       'Se hai attivato la cancellazione automatica o usi il pulsante Fuoco, i dati dell\'app spariscono. Meglio aprirla con <b>Chrome</b>.' +
       '<div class="alert-actions"><a href="' + chromeLink + '">Apri in Chrome</a><button data-action="dismiss-alert">Ho capito</button></div>');
   }
+  else showBrowserNotice();
   if (diag.lsWiped) {
     showAlert('wiped', '<div class="alert-title">Il browser aveva cancellato la memoria dell\'app</div>' +
       (diag.bootSource === 'recuperati dalla memoria di riserva'
@@ -1641,6 +1833,20 @@ function checkEnvironment() {
   });
 }
 
+/* Una volta per browser: i dati restano dentro il browser con cui si apre l'app.
+   Chi la apre a volte con Chrome e a volte con un altro browser (o da un link in una chat,
+   che può aprirsi nel browser predefinito) vede dati diversi e pensa che si sia ripristinata. */
+var BROWSER_NOTICE_KEY = 'spese2026-avviso-browser';
+function showBrowserNotice() {
+  var seen = null;
+  try { seen = localStorage.getItem(BROWSER_NOTICE_KEY); } catch (e) { return; }
+  if (seen) return;
+  var name = ENV.browser.replace(/ \d+$/, '');
+  showAlert('browser', '<div class="alert-title">📱 Stai usando ' + esc(name) + (ENV.standalone ? ' (icona sulla schermata Home)' : '') + '</div>' +
+    'I dati di quest\'app restano dentro questo browser. Se a volte la apri in un altro modo (con un altro browser, ' +
+    'o toccando un link in una chat), lì vedrai dati diversi o più vecchi. Aprila sempre nello stesso modo.' +
+    '<div class="alert-actions"><button data-action="dismiss-alert">Ho capito</button></div>', 'ok');
+}
 function stampMs(t) {   // 2026-10-02_093015 → millisecondi (ora locale)
   return new Date(+t.substring(0, 4), +t.substring(5, 7) - 1, +t.substring(8, 10),
     +t.substring(11, 13), +t.substring(13, 15), +t.substring(15, 17)).getTime();
@@ -1732,7 +1938,14 @@ function renderDiag() {
     for (var i = 0; i < rows.length; i++) html += '<div class="diag-row"><span>' + esc(rows[i][0]) + '</span><span>' + esc(rows[i][1]) + '</span></div>';
     if (diag.opens === 1 && diag.bootSource === 'vuoti') html += '<p style="font-size:.75rem;color:var(--muted);margin-top:8px">Se avevi già usato l\'app su questo telefono e ora vedi "1 apertura", il browser ha cancellato i suoi dati.</p>';
     if (!ENV.standalone && !ENV.webview && !ENV.inApp) html += '<p style="font-size:.75rem;color:var(--muted);margin-top:8px">Controlla che la scheda di Chrome non sia in incognito (barra scura con l\'icona del cappello e degli occhiali): in incognito tutto viene cancellato alla chiusura.</p>';
+    html += '<div class="card-title" style="margin:14px 0 6px">Ultimi eventi</div><div id="log-box" style="font-family:var(--mono);font-size:.68rem;color:var(--muted);line-height:1.5;overflow-wrap:anywhere">…</div>';
     el('diag-box').innerHTML = html;
+    readLog(15).then(function (list) {
+      var box = el('log-box');
+      if (!box) return;
+      list = list.slice().reverse();
+      box.innerHTML = list.length ? list.map(function (x) { return esc(logLine(x)); }).join('<br>') : 'nessuno';
+    });
   };
   paint(null);
   allBackups().then(function (l) { paint(l.length); });
@@ -1742,6 +1955,11 @@ function copyDiag() {
     var rows = diagRows(l.length), txt = 'Spese 2026 — stato del salvataggio\n';
     for (var i = 0; i < rows.length; i++) txt += rows[i][0] + ': ' + rows[i][1] + '\n';
     txt += 'UA: ' + ENV.ua + '\nReferrer: ' + (document.referrer || '—') + '\n';
+    return readLog(80).then(function (list) {
+      txt += '\nEventi:\n' + list.map(logLine).join('\n') + '\n';
+      return txt;
+    });
+  }).then(function (txt) {
     var fail = function () { showToast('Fai uno screenshot di questo riquadro', 'ok', 4000); };
     try {
       navigator.clipboard.writeText(txt).then(function () { showToast('📋 Copiato: incollalo nella chat', 'ok', 3000); }, fail);
@@ -1767,13 +1985,27 @@ if (corrupt) {  // dati illeggibili: copia di sicurezza prima di qualunque scrit
 if (lastRaw && hasData(lastRaw)) makeBackup(lastRaw);  // prima di qualunque scrittura
 S = loadState(corrupt ? null : lastRaw);
 revSeen = S.rev;
-try { renderSpese(); } catch (e) {}   // si vedono subito i dati; le modifiche restano bloccate
+var savedView = loadView();
+if (savedView) { currentMonth = savedView.mese; monthPickedByUser = !!savedView.scelto; }
+try { history.scrollRestoration = 'manual'; } catch (e) {}
+try {   // si preparano subito i dati, dove li si era lasciati; le modifiche restano bloccate
+  renderSpese();
+  if (savedView) { showTab(savedView.scheda); applyOpenCats(savedView.aperte); window.scrollTo(0, savedView.y || 0); }
+} catch (e) {}
 
-function finishBoot(idbRaw, idbDiag, written, idbRead, pendingKey) {
+function finishBoot(idbRaw, idbDiag, written, idbRead, pendingKey, idbView) {
   if (bootDone) return;
   bootDone = true;
   clearTimeout(slowTimer);
+  clearTimeout(capTimer);
   clearAlert('loading');
+  // vista: se questa scheda non ne aveva una propria, si usa la più recente tra localStorage
+  // e memoria di riserva (che c'è anche se Android ha chiuso Chrome del tutto)
+  var iv = parseView(idbView), viewFromIdb = false;
+  if (iv && (!savedView || (savedView.src !== 'scheda' && iv.t > savedView.t))) {
+    iv.src = 'riserva'; savedView = iv; viewFromIdb = true;
+    currentMonth = iv.mese; monthPickedByUser = !!iv.scelto;
+  }
   var fromIdb = false, recovered = [], lsBehind = false;
   try {
     if (parses(idbRaw)) revSeen = Math.max(revSeen, revOf(idbRaw));
@@ -1781,8 +2013,11 @@ function finishBoot(idbRaw, idbDiag, written, idbRead, pendingKey) {
     if (choice === 'idb') {
       // localStorage era solo indietro rispetto alle nostre ultime scritture (normale se
       // il telefono chiude l'app subito dopo una modifica): recupero silenzioso
-      lsBehind = !corrupt && !!lastRaw && hasData(lastRaw) &&
-        (ownFormat(lastRaw) || (Array.isArray(written) && written.indexOf(hashStr(lastRaw)) >= 0));
+      var lsSeenEver = !!(idbDiag && idbDiag.lsSeen);
+      try { var lsd = JSON.parse(localStorage.getItem(DIAG_KEY)); if (lsd && lsd.lsSeen) lsSeenEver = true; } catch (e) {}
+      lsBehind = !corrupt && ((!!lastRaw && hasData(lastRaw) &&
+        (ownFormat(lastRaw) || (Array.isArray(written) && written.indexOf(hashStr(lastRaw)) >= 0))) ||
+        (!(lastRaw && hasData(lastRaw)) && !lsSeenEver));
       S = loadState(idbRaw);
       persist();                       // revisione = revSeen + 1: più alta di entrambe
       fromIdb = true;
@@ -1801,11 +2036,28 @@ function finishBoot(idbRaw, idbDiag, written, idbRead, pendingKey) {
   bootRev = S.rev;
   ready = true;
   document.body.classList.remove('booting');
-  renderSpese();
+  if (viewFromIdb) {
+    renderSpese(); showTab(savedView.scheda); applyOpenCats(savedView.aperte);
+  } else {
+    rerenderPreservingUI();             // categorie aperte restano quelle di prima
+  }
+  if (activeTab() === 'riepilogo') { renderBackups(); renderDiag(); }
+  viewReady = true;
+  if (savedView) { try { sessionStorage.setItem(VIEW_KEY, JSON.stringify(viewState())); } catch (e) {} }   // niente localStorage all'avvio
+  try {
+    var nav = (performance.getEntriesByType && performance.getEntriesByType('navigation')[0] || {}).type || '';
+    logEv('avvio', { nav: nav, scartata: !!document.wasDiscarded, come: ENV.standalone ? 'home' : (ENV.webview || ENV.inApp ? 'altra-app' : 'scheda'),
+      scelta: fromIdb ? 'riserva' : 'principale', lsRev: bootRaw ? revOf(bootRaw) : null, idbRev: parses(idbRaw) ? revOf(idbRaw) : null,
+      letta: !!idbRead, rev: S.rev, voci: countVoci(S), mese: MONTHS[currentMonth], ms: Math.round(performance.now()),
+      vista: savedView ? savedView.src + ':' + savedView.scheda + '/' + MONTHS[savedView.mese] : 'nuova',
+      recuperati: recovered.length ? recovered.join('+') : undefined });
+  } catch (e) {}
   if (fromIdb && !lsUnavailable && !lsBehind) showToast('↺ Dati recuperati dalla memoria di riserva', 'ok', 5000);
   else if (corrupt) showToast('⚠️ Dati salvati illeggibili: copia di sicurezza conservata', 'error', 6000);
   else if (recovered.length) showToast('↺ Dati recuperati: ' + recovered.join(', '), 'ok', 5000);
   try { checkEnvironment(); checkRecovery(); checkPending(pendingKey); } catch (e) {}
+  setTimeout(function () { pruneLog(); pruneIdbBackups(); }, 3000);
+  restoreScroll(savedView ? savedView.y : 0);   // dopo gli avvisi in cima, così la posizione torna giusta
   // Chiede al browser di non cancellare mai i dati salvati per liberare spazio.
   try {
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().then(function (r) { persisted = r; }, function () {});
@@ -1824,7 +2076,10 @@ function lateIdb(idbRaw, written, pendingKey) {
     bootRev = S.rev;
     rerenderPreservingUI();
     clearAlert('recovery');
-    showToast('↺ Dati recuperati dalla memoria di riserva', 'ok', 5000);
+    logEv('riserva-tardiva', { usata: true, rev: S.rev, voci: countVoci(S) });
+    var lateBehind = !corrupt && !!bootRaw && hasData(bootRaw) &&
+      (ownFormat(bootRaw) || (Array.isArray(written) && written.indexOf(hashStr(bootRaw)) >= 0));
+    if (!lateBehind && !lsUnavailable) showToast('↺ Dati recuperati dalla memoria di riserva', 'ok', 5000);
   } else if (hasData(idbRaw) && revOf(idbRaw) > revOf(corrupt ? null : bootRaw) && canon(idbRaw) !== canon(lastJson || lastRaw)) {
     // l'utente ha già modificato: la copia più recente arrivata tardi non si butta,
     // la si conserva e la si propone
@@ -1833,26 +2088,39 @@ function lateIdb(idbRaw, written, pendingKey) {
 }
 
 // Si aspetta la memoria di riserva: di solito risponde in meno di un decimo di secondo.
+var idbBootRead = false;   // la memoria di riserva è stata letta in questa sessione
+var idbFailures = 0;       // letture fallite (errore, non semplice lentezza)
 var slowTimer = setTimeout(function () {
+  document.body.classList.add('slow');
   showAlert('loading', '<div class="alert-title">Caricamento dei dati…</div>', 'ok');
 }, 1500);
-var capTimer = setTimeout(function () { finishBoot(null, null, null, false); }, 8000);
+/* Dopo 8 s: se la memoria di riserva dà errore si parte senza; se è solo lenta si continua ad
+   aspettarla (partire con i dati di localStorage potrebbe mostrare dati vecchi), ma si offre
+   la possibilità di aprire subito. */
+var capTimer = setTimeout(function () {
+  if (bootDone) return;
+  if (idbFailures > 0) { finishBoot(null, null, null, false); return; }
+  document.body.classList.add('slow');
+  showAlert('loading', '<div class="alert-title">Caricamento dei dati…</div>La memoria del telefono sta rispondendo lentamente.' +
+    '<div class="alert-actions"><button id="boot-anyway">Apri senza aspettare</button></div>', 'ok');
+  var btn = el('boot-anyway');
+  if (btn) btn.onclick = function () { logEv('apri-senza-aspettare'); finishBoot(null, null, null, false); };
+}, 8000);
 function readIdbState() {
-  return Promise.all([idbGetStrict('main'), idbGetStrict('diag'), idbGetStrict('written'), idbGetStrict(PENDING_KEY)]);
+  return Promise.all([idbGetStrict('main'), idbGetStrict('diag'), idbGetStrict('written'), idbGetStrict(PENDING_KEY), idbGet('vista')]);
 }
-readIdbState().then(function (r) {
-  clearTimeout(capTimer);
-  if (!bootDone) finishBoot(r[0], r[1], r[2], true, r[3]);
-  else lateIdb(r[0], r[2], r[3]);
-}, function () {
-  // la memoria di riserva non ha risposto: si parte da localStorage senza toccarla,
-  // e si riprova a leggerla tra un secondo
-  clearTimeout(capTimer);
-  finishBoot(null, null, null, false);
-  setTimeout(function () {
-    readIdbState().then(function (r) { lateIdb(r[0], r[2], r[3]); }, function () {});
-  }, 1000);
-});
+function bootRead() {
+  readIdbState().then(function (r) {
+    idbBootRead = true;
+    if (!bootDone) finishBoot(r[0], r[1], r[2], true, r[3], r[4]);
+    else lateIdb(r[0], r[2], r[3]);
+  }, function () {
+    // lettura fallita: si riprova (prima dello sblocco ogni mezzo secondo, poi ogni 2 s)
+    idbFailures++;
+    if (idbFailures < 40) setTimeout(bootRead, bootDone ? 2000 : 500);
+  });
+}
+bootRead();
 </script>
 </body>
 </html>

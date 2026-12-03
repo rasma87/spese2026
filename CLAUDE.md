@@ -62,5 +62,5 @@ memoria di riserva lenta, localStorage svuotato/bloccato/rovinato, falsi allarmi
   stessa origine e verificare che tutti i valori siano ancora presenti e uguali.
 - Verificare che nessun errore JavaScript compaia (pageerror) e che il file non contenga
   `<\/script>` o altri escape rotti.
-- Chromium: `/opt/pw-browsers/chromium`; playwright-core:
-  `/opt/node22/lib/node_modules/playwright/node_modules/playwright-core/index.mjs`.
+- Chromium: `/opt/pw-browsers/chromium`; playwright-core: `/opt/node-tools/node_modules/playwright-core/index.mjs`
+  (in ambienti più vecchi: `/opt/node22/lib/node_modules/playwright/node_modules/playwright-core/index.mjs`).

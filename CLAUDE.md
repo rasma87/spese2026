@@ -28,8 +28,19 @@ e non c'è un'altra copia. Una modifica sbagliata li cancella per sempre.
    `max(S.rev, revSeen) + 1`. All'avvio `chooseCopy()` decide tra localStorage e
    IndexedDB; la copia scartata, se più recente e con dati, va sempre tra le copie
    (`keepCopy` / backup `x`) e viene proposta all'utente. Mai buttare una copia più recente.
-8. **All'avvio si aspetta la risposta di IndexedDB** (fino a 8 s) prima di sbloccare
-   l'app (`body.booting`). Non accorciare a un tempo fisso breve.
+8. **All'avvio si aspetta la risposta di IndexedDB** prima di sbloccare l'app
+   (`body.booting`). Se la lettura dà errore si riprova (`bootRead`); dopo 8 s si parte
+   senza solo se le letture falliscono, altrimenti si continua ad aspettare mostrando il
+   pulsante "Apri senza aspettare". Mai sbloccare da soli con la copia di localStorage
+   mentre la memoria di riserva sta ancora rispondendo: potrebbe essere vecchia.
+9. **La vista (mese, scheda, categorie aperte, scorrimento) è separata dai dati**: chiave
+   `spese2026-vista` in sessionStorage (ogni azione) e, quando si lascia l'app, anche in
+   localStorage e in IndexedDB (`vista`). Si ripristina se l'utente è uscito da meno di 2 ore
+   (`VIEW_MAX_AGE`), altrimenti si riparte dal mese di oggi. Il mese non cambia mai da solo
+   per assenze brevi. Non scrivere localStorage all'avvio (ritarda il salvataggio su disco).
+10. **Registro eventi**: `logEv()` annota in IndexedDB (`log`, ultimi 200) avvii, uscite,
+   ritorni, ripristini, avvisi. Finisce in "Copia questi dati": se l'utente segnala un
+   problema, chiedere quel testo prima di fare ipotesi.
 
 ## Test di regressione
 

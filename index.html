@@ -1150,23 +1150,29 @@ function openCats() {
   return o;
 }
 function viewState() {
-  return { t: Date.now(), mese: currentMonth, scelto: monthPickedByUser, scheda: activeTab(), aperte: openCats(), y: Math.round(window.scrollY || 0) };
+  // t = quando l'utente ha lasciato l'app (non quando arriva l'evento: a pagina già nascosta
+  // da ore, un ricaricamento non deve far ripartire il conteggio delle 2 ore)
+  return { t: hiddenAt || Date.now(), mese: currentMonth, scelto: monthPickedByUser, scheda: activeTab(), aperte: openCats(), y: Math.round(window.scrollY || 0) };
 }
-/* Salva la vista. Nella scheda (sessionStorage) e in localStorage subito; con durable anche
-   nella memoria di riserva, che sopravvive anche se Android chiude Chrome del tutto
-   (Chrome per Android cancella sessionStorage a ogni riavvio). */
+/* Salva la vista nella scheda (sessionStorage). Con durable, quando si lascia l'app, anche in
+   localStorage e nella memoria di riserva: servono a una nuova apertura e sopravvivono anche
+   se Android chiude Chrome del tutto (Chrome per Android cancella sessionStorage a ogni riavvio).
+   Così un'altra finestra aperta mentre si usa questa non ne eredita la vista. */
 function saveView(durable) {
   if (!viewReady) return;
   var v = viewState(), j = JSON.stringify(v);
   try { sessionStorage.setItem(VIEW_KEY, j); } catch (e) {}
-  try { localStorage.setItem(VIEW_KEY, j); } catch (e) {}
-  if (durable) idbPut('vista', v);
+  if (durable) {
+    try { localStorage.setItem(VIEW_KEY, j); } catch (e) {}
+    idbPut('vista', v);
+  }
 }
 function parseView(v) {
   if (typeof v === 'string') { try { v = JSON.parse(v); } catch (e) { return null; } }
   if (!v || typeof v !== 'object') return null;
   var age = Date.now() - (+v.t || 0);
-  if (!(age >= 0 && age < VIEW_MAX_AGE)) return null;
+  // tollera piccoli salti indietro dell'orologio (correzione automatica dell'ora del telefono)
+  if (!(age > -10 * 60 * 1000 && age < VIEW_MAX_AGE)) return null;
   if (!(v.mese >= 0 && v.mese < MONTHS.length)) return null;
   if (['spese', 'banca', 'riepilogo'].indexOf(v.scheda) < 0) v.scheda = 'spese';
   if (!Array.isArray(v.aperte)) v.aperte = [];

@@ -192,7 +192,10 @@ body {
   width: 100%;
 }
 .modal h3 { font-size: 1rem; margin-bottom: 16px; color: var(--muted); text-transform: uppercase; letter-spacing: .08em; }
-.month-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.month-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; max-height: 62vh; overflow-y: auto; }
+.month-year { grid-column: 1 / -1; font-size: .72rem; font-weight: 700; color: var(--muted); letter-spacing: .08em; margin-top: 6px; }
+.year-sep { font-size: .72rem; font-weight: 700; color: var(--muted); letter-spacing: .08em; padding: 12px 0 2px; border-bottom: 1px solid var(--border); }
+.riepilogo-table tr.year-row td { font-size: .68rem; font-weight: 700; color: var(--muted); letter-spacing: .08em; text-align: left; padding-top: 12px; }
 .month-btn {
   background: var(--bg3); border: 1px solid var(--border);
   border-radius: 10px; padding: 14px 8px; text-align: center;
@@ -315,7 +318,7 @@ body.booting #alert-box { pointer-events: auto; }
 
 <!-- TOP BAR -->
 <div class="topbar">
-  <h1>Spese <span>2026</span></h1>
+  <h1>Spese <span id="title-year">2026</span></h1>
   <div class="month-pill" data-action="open-month-modal">
     <span id="currentMonthLabel"></span> ▾
   </div>
@@ -497,7 +500,40 @@ body.booting #alert-box { pointer-events: auto; }
    DATI — tutto lo stato vive in memoria (S); localStorage è solo il
    salvataggio persistente. Nessuna lettura da localStorage durante l'uso.
    ══════════════════════════════════════════════════════════════════════ */
-var MONTHS = ['Giugno','Luglio','Agosto','Settembre','Ottobre','Novembre','Dicembre'];
+/* Mesi: dall'indice 0 = Giugno 2026 in poi, uno dopo l'altro (7 = Gennaio 2027, ...).
+   Nei dati salvati ogni mese è la chiave con il suo indice ("0".."6" per il 2026,
+   "7".."18" per il 2027): i mesi nuovi si AGGIUNGONO, quelli esistenti non cambiano.
+   L'elenco arriva fino a Dicembre dell'anno in corso (almeno Dicembre 2027), così
+   negli anni seguenti si allunga da solo. */
+var MONTH_NAMES = ['Gennaio','Febbraio','Marzo','Aprile','Maggio','Giugno','Luglio','Agosto','Settembre','Ottobre','Novembre','Dicembre'];
+var FIRST_YEAR = 2026, FIRST_MONTH = 5;   // Giugno 2026
+var MONTHS = [], MONTH_YEARS = [];
+(function () {
+  var lastYear = Math.max(2027, new Date().getFullYear());
+  var count = (lastYear - FIRST_YEAR) * 12 + 12 - FIRST_MONTH;
+  for (var i = 0; i < count; i++) {
+    var mm = FIRST_MONTH + i;
+    MONTHS.push(MONTH_NAMES[mm % 12]);
+    MONTH_YEARS.push(FIRST_YEAR + Math.floor(mm / 12));
+  }
+})();
+function isMonthKey(k) { return /^(0|[1-9]\d*)$/.test(k) && +k < MONTHS.length; }
+/* "Gennaio 2027"; per il 2026 basta il nome, se short "Gen '27". */
+function monthLabel(mi, short) {
+  var y = MONTH_YEARS[mi], n = short ? MONTHS[mi].substring(0, 3) : MONTHS[mi];
+  if (y === FIRST_YEAR) return n;
+  return short ? n + " '" + String(y).slice(2) : n + ' ' + y;
+}
+/* Ultimo mese da mostrare negli elenchi: quello di oggi, o più avanti se ci sono dati. */
+function lastVisibleMonth() {
+  var last = Math.max(monthForDate(new Date()), currentMonth);
+  for (var mi = MONTHS.length - 1; mi > last; mi--) {
+    var m = S.months[mi];
+    if (num(m.entrateCarta) || num(m.entrateContanti)) return mi;
+    for (var c = 0; c < CATEGORIES.length; c++) if (m.cats[CATEGORIES[c]].length) return mi;
+  }
+  return last;
+}
 var CATEGORIES = [
   'Affitto/Mutuo','Spesa alimentare','Ristoranti/Bar','Trasporti',
   'Carburante','Abbigliamento','Salute/Farmacia','Sport/Benessere',
@@ -507,7 +543,7 @@ var STORAGE_KEY = 'spese2026';
 // Le versioni dal 4 giugno all'8 luglio salvavano qui, con un altro formato.
 var LEGACY_B_KEY = 'spese2026b';
 
-// Mese mostrato all'apertura: quello di oggi (Giugno 2026 = 0 ... Dicembre 2026 = 6).
+// Mese mostrato all'apertura: quello di oggi (Giugno 2026 = 0, Gennaio 2027 = 7, ...).
 function monthForDate(d) {
   var idx = (d.getFullYear() - 2026) * 12 + d.getMonth() - 5;
   return Math.max(0, Math.min(MONTHS.length - 1, idx));
@@ -535,7 +571,7 @@ function loadState(rawStr) {
             rev: +raw.rev || 0, savedAt: +raw.savedAt || 0 };
   // Tutto ciò che questa versione non conosce viene conservato così com'è.
   for (var rk in raw) {
-    if (rk !== 'global' && rk !== 'legacyBImported' && rk !== 'rev' && rk !== 'savedAt' && !/^[0-6]$/.test(rk)) s.extra[rk] = raw[rk];
+    if (rk !== 'global' && rk !== 'legacyBImported' && rk !== 'rev' && rk !== 'savedAt' && !isMonthKey(rk)) s.extra[rk] = raw[rk];
   }
   if (raw.global && typeof raw.global === 'object') for (var gk in raw.global) s.global[gk] = raw.global[gk];
   if (raw.global && raw.global.saldoIniziale != null) s.global.saldoIniziale = str(raw.global.saldoIniziale);
@@ -788,12 +824,16 @@ function updateAllTotals() {
   var saldoCartaTotale = num(S.global.saldoIniziale);
   var html = '';
 
+  var lastShown = lastVisibleMonth();
   for (var mi = 0; mi < MONTHS.length; mi++) {
     if (mi >= 1) saldoCarta = 0;
     var mt = monthTotals(mi);
     saldoCarta = r2(saldoCarta + mt.entrateCarta - mt.carta);
     saldoCash = r2(saldoCash + mt.entrateContanti - mt.contanti);
     saldoCartaTotale = r2(saldoCartaTotale + mt.entrateCarta - mt.carta);
+    if (mi > lastShown) continue;          // mesi futuri vuoti: non si mostrano (i totali li contano)
+    if (lastShown >= 12 - FIRST_MONTH && (mi === 0 || MONTH_YEARS[mi] !== MONTH_YEARS[mi - 1]))
+      html += '<div class="year-sep">' + MONTH_YEARS[mi] + '</div>';
 
     html += '<div class="banca-row"><div>' +
       '<div class="banca-month">' + MONTHS[mi] + '</div>' +
@@ -828,6 +868,7 @@ function updateAllTotals() {
 function renderSpese() {
   var m = S.months[currentMonth];
   el('currentMonthLabel').textContent = MONTHS[currentMonth];
+  el('title-year').textContent = MONTH_YEARS[currentMonth];
   el('inp-entrate-carta').value = m.entrateCarta;
   el('inp-entrate-contanti').value = m.entrateContanti;
   el('inp-saldo-iniziale').value = S.global.saldoIniziale;
@@ -916,11 +957,15 @@ function rerenderPreservingUI() {
 function renderRiepilogo() {
   var html = '<table class="riepilogo-table"><thead><tr><th>Mese</th><th>💳 Carta/<wbr>conto</th><th>💵 Cont.</th><th>Uscite</th><th style="color:var(--accent)">Entrate</th></tr></thead><tbody>';
   var totCarta = 0, totCont = 0, totEntrate = 0;
+  var lastShown = lastVisibleMonth(), twoYears = lastShown >= 12 - FIRST_MONTH;
   for (var mi = 0; mi < MONTHS.length; mi++) {
     var t = monthTotals(mi);
     var tot = t.carta + t.contanti;
     var entrate = t.entrateCarta + t.entrateContanti;
     totCarta += t.carta; totCont += t.contanti; totEntrate += entrate;
+    if (mi > lastShown) continue;
+    if (twoYears && (mi === 0 || MONTH_YEARS[mi] !== MONTH_YEARS[mi - 1]))
+      html += '<tr class="year-row"><td colspan="5">' + MONTH_YEARS[mi] + '</td></tr>';
     html += '<tr><td>' + MONTHS[mi].substring(0, 3) + '</td>' +
       '<td style="color:var(--accent2)">' + (t.carta > 0 ? fmt(t.carta) : '—') + '</td>' +
       '<td style="color:var(--cash)">' + (t.contanti > 0 ? fmt(t.contanti) : '—') + '</td>' +
@@ -1049,7 +1094,7 @@ document.addEventListener('click', function (e) {
     if (descs.length) descs[descs.length - 1].focus();
 
   } else if (a === 'del-voce') {
-    logEv('voce-eliminata', { mese: MONTHS[currentMonth], cat: ci });
+    logEv('voce-eliminata', { mese: monthLabel(currentMonth), cat: ci });
     m.cats[CATEGORIES[ci]].splice(ii, 1);
     var ok = persist();
     renderVoci(ci);
@@ -1075,6 +1120,7 @@ document.addEventListener('click', function (e) {
   } else if (a === 'open-month-modal') {
     var grid = '';
     for (var i = 0; i < MONTHS.length; i++) {
+      if (i === 0 || MONTH_YEARS[i] !== MONTH_YEARS[i - 1]) grid += '<div class="month-year">' + MONTH_YEARS[i] + '</div>';
       grid += '<div class="month-btn' + (i === currentMonth ? ' active' : '') + '" data-action="select-month" data-mi="' + i + '">' + MONTHS[i] + '</div>';
     }
     el('monthGrid').innerHTML = grid;
@@ -1228,7 +1274,7 @@ function onResume() {
   if (!monthPickedByUser && away > VIEW_MAX_AGE) {
     var mi = monthForDate(new Date());
     if (mi !== currentMonth) {
-      logEv('mese-automatico', { da: MONTHS[currentMonth], a: MONTHS[mi] });
+      logEv('mese-automatico', { da: monthLabel(currentMonth), a: monthLabel(mi) });
       currentMonth = mi; changed = true;
       if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
       el('monthModal').classList.remove('open');
@@ -1415,7 +1461,7 @@ function summary(raw) {
       var m = st.months[mi], n = 0;
       for (var c = 0; c < CATEGORIES.length; c++) n += m.cats[CATEGORIES[c]].length;
       voci += n;
-      if (n || num(m.entrateCarta) || num(m.entrateContanti)) mesi.push(MONTHS[mi].substring(0, 3));
+      if (n || num(m.entrateCarta) || num(m.entrateContanti)) mesi.push(monthLabel(mi, true));
     }
     return (voci === 1 ? '1 voce' : voci + ' voci') + (mesi.length ? ' · ' + mesi.join(', ') : '');
   } catch (e) { return ''; }
@@ -1683,7 +1729,7 @@ function chooseCopy(lsRaw, lsCorrupt, idbRaw, written) {
    DIAGNOSI — dice in che modo è aperta l'app e se il browser conserva
    davvero i dati tra un'apertura e l'altra.
    ══════════════════════════════════════════════════════════════════════ */
-var APP_VERSION = '3 dicembre 2026';
+var APP_VERSION = '4 dicembre 2026 (2027)';
 var DIAG_KEY = 'spese2026-diag';
 var diag = { opens: 0, firstSeen: 0, prevOpen: 0, lsWiped: false, bootSource: '', countStarted: false };
 var persisted = null;
@@ -2048,8 +2094,8 @@ function finishBoot(idbRaw, idbDiag, written, idbRead, pendingKey, idbView) {
     var nav = (performance.getEntriesByType && performance.getEntriesByType('navigation')[0] || {}).type || '';
     logEv('avvio', { nav: nav, scartata: !!document.wasDiscarded, come: ENV.standalone ? 'home' : (ENV.webview || ENV.inApp ? 'altra-app' : 'scheda'),
       scelta: fromIdb ? 'riserva' : 'principale', lsRev: bootRaw ? revOf(bootRaw) : null, idbRev: parses(idbRaw) ? revOf(idbRaw) : null,
-      letta: !!idbRead, rev: S.rev, voci: countVoci(S), mese: MONTHS[currentMonth], ms: Math.round(performance.now()),
-      vista: savedView ? savedView.src + ':' + savedView.scheda + '/' + MONTHS[savedView.mese] : 'nuova',
+      letta: !!idbRead, rev: S.rev, voci: countVoci(S), mese: monthLabel(currentMonth), ms: Math.round(performance.now()),
+      vista: savedView ? savedView.src + ':' + savedView.scheda + '/' + monthLabel(savedView.mese) : 'nuova',
       recuperati: recovered.length ? recovered.join('+') : undefined });
   } catch (e) {}
   if (fromIdb && !lsUnavailable && !lsBehind) showToast('↺ Dati recuperati dalla memoria di riserva', 'ok', 5000);

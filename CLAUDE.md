@@ -4,6 +4,13 @@ L'app è un solo file, `index.html`, pubblicato su GitHub Pages dal branch `main
 I dati dell'utente esistono SOLO nel localStorage del suo telefono: non c'è un server
 e non c'è un'altra copia. Una modifica sbagliata li cancella per sempre.
 
+## Mesi
+
+`MONTHS[0]` = Giugno 2026, poi un mese dopo l'altro (7 = Gennaio 2027, 18 = Dicembre 2027…).
+Nei dati ogni mese è la chiave con il suo indice; l'elenco arriva fino a Dicembre dell'anno
+in corso (almeno il 2027) e si allunga da solo: i mesi nuovi si aggiungono, gli indici
+esistenti non cambiano mai. `MONTH_YEARS[i]` dà l'anno; `monthLabel()` il nome con l'anno.
+
 ## Regole sui dati (obbligatorie)
 
 1. **Non cambiare mai la chiave `spese2026` né il formato salvato.** Si possono solo

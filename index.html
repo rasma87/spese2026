@@ -192,7 +192,7 @@ body {
   width: 100%;
 }
 .modal h3 { font-size: 1rem; margin-bottom: 16px; color: var(--muted); text-transform: uppercase; letter-spacing: .08em; }
-.month-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; max-height: 62vh; overflow-y: auto; }
+.month-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; max-height: 62vh; overflow-y: auto; overscroll-behavior: contain; }
 .month-year { grid-column: 1 / -1; font-size: .72rem; font-weight: 700; color: var(--muted); letter-spacing: .08em; margin-top: 6px; }
 .year-sep { font-size: .72rem; font-weight: 700; color: var(--muted); letter-spacing: .08em; padding: 12px 0 2px; border-bottom: 1px solid var(--border); }
 .riepilogo-table tr.year-row td { font-size: .68rem; font-weight: 700; color: var(--muted); letter-spacing: .08em; text-align: left; padding-top: 12px; }
@@ -394,7 +394,7 @@ body.booting #alert-box { pointer-events: auto; }
 
     <div class="saldo-init-row">
       <div>
-        <div class="stat-label">Saldo iniziale al 1° Giugno</div>
+        <div class="stat-label">Saldo iniziale al 1° Giugno 2026</div>
         <div style="font-size:.72rem;color:var(--muted);margin-top:2px;">modifica se cambia</div>
       </div>
       <div style="display:flex;align-items:center;gap:6px">
@@ -508,21 +508,48 @@ body.booting #alert-box { pointer-events: auto; }
 var MONTH_NAMES = ['Gennaio','Febbraio','Marzo','Aprile','Maggio','Giugno','Luglio','Agosto','Settembre','Ottobre','Novembre','Dicembre'];
 var FIRST_YEAR = 2026, FIRST_MONTH = 5;   // Giugno 2026
 var MONTHS = [], MONTH_YEARS = [];
-(function () {
-  var lastYear = Math.max(2027, new Date().getFullYear());
-  var count = (lastYear - FIRST_YEAR) * 12 + 12 - FIRST_MONTH;
-  for (var i = 0; i < count; i++) {
+/* Aggiunge mesi in coda fino a Dicembre di lastYear: mai togliere né spostare un mese.
+   Restituisce true se l'elenco è cresciuto. */
+function growMonths(lastYear) {
+  lastYear = Math.min(+lastYear || 0, FIRST_YEAR + 100);
+  var count = (lastYear - FIRST_YEAR) * 12 + 12 - FIRST_MONTH, grew = false;
+  for (var i = MONTHS.length; i < count; i++) {
     var mm = FIRST_MONTH + i;
     MONTHS.push(MONTH_NAMES[mm % 12]);
     MONTH_YEARS.push(FIRST_YEAR + Math.floor(mm / 12));
+    grew = true;
   }
-})();
+  return grew;
+}
+growMonths(Math.max(2027, new Date().getFullYear()));
+/* Estende l'elenco ai mesi con dati presenti in un salvataggio oltre l'ultimo mese noto
+   (per esempio inseriti mentre l'orologio del telefono era avanti): così restano visibili. */
+function growMonthsFor(rawStr) {
+  try {
+    var o = JSON.parse(rawStr), y = 0;
+    if (!o || typeof o !== 'object') return false;
+    for (var k in o) {
+      if (!/^(0|[1-9]\d*)$/.test(k) || +k < MONTHS.length) continue;
+      var m = o[k];
+      if (!m || typeof m !== 'object') continue;
+      var has = num(m.entrateCarta) || num(m.entrateContanti) || num(m.entrate);
+      if (m.cats && typeof m.cats === 'object') for (var c in m.cats) if (Array.isArray(m.cats[c]) ? m.cats[c].length : m.cats[c]) has = true;
+      if (has) y = Math.max(y, FIRST_YEAR + Math.floor((FIRST_MONTH + +k) / 12));
+    }
+    return y ? growMonths(y) : false;
+  } catch (e) { return false; }
+}
+/* Dopo che l'elenco dei mesi è cresciuto, lo stato in memoria prende i mesi nuovi
+   (stessi dati, stessa revisione: si rilegge dalla sua stessa forma salvata). */
+function syncMonthsWithState() {
+  if (S && S.months.length < MONTHS.length) S = loadState(stateToJson(S));
+}
 function isMonthKey(k) { return /^(0|[1-9]\d*)$/.test(k) && +k < MONTHS.length; }
 /* "Gennaio 2027"; per il 2026 basta il nome, se short "Gen '27". */
 function monthLabel(mi, short) {
   var y = MONTH_YEARS[mi], n = short ? MONTHS[mi].substring(0, 3) : MONTHS[mi];
   if (y === FIRST_YEAR) return n;
-  return short ? n + " '" + String(y).slice(2) : n + ' ' + y;
+  return short ? n + "\u00a0'" + String(y).slice(2) : n + ' ' + y;   // spazio che non va a capo
 }
 /* Ultimo mese da mostrare negli elenchi: quello di oggi, o più avanti se ci sono dati. */
 function lastVisibleMonth() {
@@ -617,14 +644,7 @@ function persist(backupRaw) {
   S.rev = Math.max(S.rev || 0, revSeen) + 1;
   revSeen = S.rev;
   S.savedAt = Date.now();
-  var out = {};
-  for (var xk in S.extra) out[xk] = S.extra[xk];
-  out.global = S.global;
-  out.legacyBImported = S.legacyBImported ? 1 : 0;
-  out.rev = S.rev;
-  out.savedAt = S.savedAt;
-  for (var mi = 0; mi < S.months.length; mi++) out[mi] = S.months[mi];
-  var json = JSON.stringify(out);
+  var json = stateToJson(S);
   lastJson = json;
   var idbDone = idbWriteMain(json, S.rev, backupRaw);   // memoria di riserva: scritta anche se localStorage fallisce
   try {
@@ -645,6 +665,18 @@ function persist(backupRaw) {
   }
 }
 
+/* Lo stato nella forma in cui si salva (prima i campi sconosciuti, poi i nostri, poi i mesi). */
+function stateToJson(st) {
+  var out = {};
+  for (var xk in st.extra) out[xk] = st.extra[xk];
+  out.global = st.global;
+  out.legacyBImported = st.legacyBImported ? 1 : 0;
+  out.rev = st.rev;
+  out.savedAt = st.savedAt;
+  for (var mi = 0; mi < st.months.length; mi++) out[mi] = st.months[mi];
+  return JSON.stringify(out);
+}
+
 /* Se un'altra istanza dell'app (l'icona sulla home, una scheda di Chrome,
    una finestra rimasta in memoria) ha salvato dati più recenti, li ricarica.
    Va chiamata PRIMA di ogni modifica: così una copia vecchia dell'app non
@@ -663,6 +695,7 @@ function syncFromStorage() {
   // un'altra finestra ha salvato: si prendono i suoi dati, ma la revisione non torna
   // indietro e, se i suoi dati sono più vecchi dei nostri, i nostri finiscono tra le copie
   var prev = Math.max(S.rev || 0, revSeen);
+  growMonthsFor(raw);
   logEv('altra-finestra', { rev: revOf(raw), mio: prev, propria: ownFormat(raw), voci: countVoci(loadState(raw)) });
   if (revOf(raw) < prev && lastJson && hasData(lastJson)) makeBackup(lastJson);
   S = loadState(raw);
@@ -1125,6 +1158,8 @@ document.addEventListener('click', function (e) {
     }
     el('monthGrid').innerHTML = grid;
     el('monthModal').classList.add('open');
+    var mg = el('monthGrid'), act = mg.querySelector('.month-btn.active');
+    if (act) mg.scrollTop += act.getBoundingClientRect().top - mg.getBoundingClientRect().top - (mg.clientHeight - act.offsetHeight) / 2;
 
   } else if (a === 'select-month') {
     currentMonth = +t.dataset.mi;
@@ -1268,6 +1303,7 @@ function onResume() {
   // dopo più di 2 ore lontano dall'app si riparte dal mese di oggi (come a una nuova apertura);
   // per assenze brevi il mese non cambia mai, nemmeno a cavallo della mezzanotte
   if (away > VIEW_MAX_AGE) monthPickedByUser = false;
+  if (growMonths(new Date().getFullYear())) syncMonthsWithState();   // es. app aperta a cavallo di Capodanno
   var prevRev = S.rev;
   var changed = syncFromStorage();
   logEv('ritorno', changed ? { da: prevRev, a: S.rev, voci: countVoci(S) } : null);
@@ -1493,6 +1529,7 @@ function restoreFrom(raw) {
   logEv('ripristino', { prima: countVoci(S), dopo: countVoci(loadState(raw)) });
   makeBackup(cur);
   var hadLegacy = S && S.legacyBImported;
+  growMonthsFor(raw);
   S = loadState(raw);   // persist() gli darà una revisione più alta di tutte
   if (hadLegacy) S.legacyBImported = true;
   // la copia dei dati attuali va nella stessa scrittura del ripristino
@@ -2029,6 +2066,7 @@ if (corrupt) {  // dati illeggibili: copia di sicurezza prima di qualunque scrit
   try { if (!localStorage.getItem('spese2026-illeggibile')) localStorage.setItem('spese2026-illeggibile', lastRaw); } catch (e) {}
 }
 if (lastRaw && hasData(lastRaw)) makeBackup(lastRaw);  // prima di qualunque scrittura
+if (!corrupt && lastRaw) growMonthsFor(lastRaw);
 S = loadState(corrupt ? null : lastRaw);
 revSeen = S.rev;
 var savedView = loadView();
@@ -2045,6 +2083,7 @@ function finishBoot(idbRaw, idbDiag, written, idbRead, pendingKey, idbView) {
   clearTimeout(slowTimer);
   clearTimeout(capTimer);
   clearAlert('loading');
+  if (parses(idbRaw) && growMonthsFor(idbRaw)) syncMonthsWithState();
   // vista: se questa scheda non ne aveva una propria, si usa la più recente tra localStorage
   // e memoria di riserva (che c'è anche se Android ha chiuso Chrome del tutto)
   var iv = parseView(idbView), viewFromIdb = false;
@@ -2112,6 +2151,7 @@ function finishBoot(idbRaw, idbDiag, written, idbRead, pendingKey, idbView) {
 /* Risposta della memoria di riserva arrivata dopo il tempo massimo di attesa. */
 function lateIdb(idbRaw, written, pendingKey) {
   checkPending(pendingKey);
+  if (parses(idbRaw) && growMonthsFor(idbRaw)) syncMonthsWithState();
   if (!parses(idbRaw) || idbRaw === lastRaw || idbRaw === lastJson || idbRaw === bootRaw) return;
   revSeen = Math.max(revSeen, revOf(idbRaw));
   if (S.rev === bootRev && chooseCopy(corrupt ? null : bootRaw, corrupt, idbRaw, written) === 'idb') {

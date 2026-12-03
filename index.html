@@ -1198,12 +1198,18 @@ function applyOpenCats(list) {
    poco dopo (liste disegnate in ritardo); si ferma appena l'utente tocca lo schermo. */
 function restoreScroll(y) {
   y = +y || 0;
-  var tries = 0, stop = false;
-  try { window.addEventListener('touchstart', function () { stop = true; }, { once: true, passive: true }); } catch (e) {}
+  var start = Date.now(), stop = false;
+  var cancel = function () { stop = true; };
+  // qualunque gesto dell'utente, o l'uscita dall'app, ferma subito il riposizionamento
+  try {
+    var evs = ['pointerdown', 'touchstart', 'wheel', 'keydown'];
+    for (var i = 0; i < evs.length; i++) window.addEventListener(evs[i], cancel, { once: true, passive: true, capture: true });
+    document.addEventListener('visibilitychange', cancel, { once: true });
+  } catch (e) {}
   (function again() {
-    if (stop) return;
+    if (stop || Date.now() - start > 1500) return;   // al massimo 1,5 s dall'apertura, a orologio
     window.scrollTo(0, y);
-    if (Math.abs((window.scrollY || 0) - y) > 2 && ++tries < 20) setTimeout(again, 100);
+    if (Math.abs((window.scrollY || 0) - y) > 2) setTimeout(again, 100);
   })();
 }
 
